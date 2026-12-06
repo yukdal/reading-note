@@ -1,10 +1,11 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import MindElixir from 'mind-elixir';
 import { ko } from 'mind-elixir/i18n';
 import 'mind-elixir/style.css';
 import type { MindmapNode } from '../../types';
 import { fromMindElixir, toMindElixir } from './mindElixirAdapter';
 import { NoteEditor, TextColorPicker } from './NodeExtras';
+import { getZoomCenter } from './zoom';
 import {
   addChild as addChildNode,
   addSibling as addSiblingNode,
@@ -29,6 +30,7 @@ const ZOOM_STEP = 0.1;
 export default function MindmapEditor({ nodes, onChange, readOnly = false }: MindmapEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mindRef = useRef<MindElixir | null>(null);
+  const initializedMindRef = useRef<MindElixir | null>(null);
   // MindmapEditor가 마지막으로 화면에 반영한 nodes. 내가 onChange로 올려보낸 참조가
   // 그대로 props.nodes로 돌아오면 이미 화면이 그 상태이므로 다시 그리지 않는다
   // (무한 루프 방지 + 드래그/편집 중 선택이 리셋되는 것을 막는다).
@@ -54,6 +56,8 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
     const mind = new MindElixir({
       el,
       direction: MindElixir.SIDE,
+      // scaleFit도 같은 원점을 사용해야 다음 scale에서 비대칭 맵이 튀지 않는다.
+      alignment: 'nodes',
       theme: {
         ...MindElixir.THEME,
         name: 'Reading Note',
@@ -104,6 +108,7 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
     let alive = true;
     mind.init(toMindElixir(nodes)).then(() => {
       if (!alive) return;
+      initializedMindRef.current = mind;
       setReady(true);
       // 레이아웃이 끝난 뒤 한 박자 늦춰 전체 가지가 보이게 화면 맞춤(기존 "화면 맞춤" 버튼과 동일한 함수).
       requestAnimationFrame(() => {
@@ -113,6 +118,7 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
 
     return () => {
       alive = false;
+      initializedMindRef.current = null;
       mind.destroy();
       mindRef.current = null;
       setReady(false);
@@ -120,6 +126,48 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
     // 마운트당 한 번만 초기화한다. nodes의 이후 변화는 아래 별도 effect가 diffRefresh로 반영한다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useLayoutEffect(() => {
+    const mind = mindRef.current;
+    if (!ready || !mind || initializedMindRef.current !== mind) return;
+
+    if (!readOnly) {
+      mind.enableEdit();
+      return;
+    }
+
+    // disableEdit는 editable만 바꾼다. 열린 입력창은 blur로 정상 종료한다.
+    const input = mind.container.querySelector<HTMLElement>('#input-box');
+    input?.blur();
+    // 포커스를 이미 잃은 입력창도 라이브러리의 blur 정리 코드를 거치게 한다.
+    if (input?.isConnected) input.dispatchEvent(new FocusEvent('blur'));
+    mind.disableEdit();
+    mind.container.querySelectorAll<HTMLElement>('.context-menu').forEach((menu) => {
+      menu.hidden = true;
+    });
+
+    // 예약된 메뉴 표시(200ms 지연), 진행 중인 단축키, 메뉴 클릭, cut/paste도 차단한다.
+    const blockEdit = (event: Event) => {
+      const target = event.target;
+      if (event.type === 'click' && !(target instanceof Element && target.closest('.context-menu'))) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    const hideMenu = () => {
+      mind.container.querySelectorAll<HTMLElement>('.context-menu').forEach((menu) => {
+        menu.hidden = true;
+      });
+    };
+    mind.bus.addListener('showContextMenu', hideMenu);
+    const container = mind.container;
+    const bus = mind.bus;
+    const events = ['click', 'contextmenu', 'keydown', 'cut', 'paste'] as const;
+    events.forEach((event) => container.addEventListener(event, blockEdit, true));
+    return () => {
+      events.forEach((event) => container.removeEventListener(event, blockEdit, true));
+      bus.removeListener('showContextMenu', hideMenu);
+    };
+  }, [readOnly, ready]);
 
   // diffRefresh는 refresh와 똑같이 선택을 지운다(라이브러리 설계). 그래서 색 변경 등으로 다시 그린 뒤
   // 같은 항목을 다시 선택한다. 삭제됐거나 접혀서 화면에 없으면 findEle가 오류를 내므로 선택 해제로 둔다.
@@ -145,6 +193,7 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
   }, [nodes]);
 
   function applyNodes(newNodes: MindmapNode[]) {
+    if (!ready || readOnly) return;
     lastSyncedRef.current = newNodes;
     redraw(newNodes);
     onChange(newNodes);
@@ -166,7 +215,7 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
   }
   function handleEditText() {
     const mind = mindRef.current;
-    if (!selected || isRoot || !mind) return;
+    if (disabled || !selected || isRoot || !mind) return;
     const topic = mind.findEle(selected.id);
     if (topic) mind.beginEdit(topic);
   }
@@ -215,13 +264,15 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
   }
   function handleZoomIn() {
     const mind = mindRef.current;
-    if (!mind) return;
-    mind.scale(Math.min(mind.scaleMax, mind.scaleVal + ZOOM_STEP));
+    const container = containerRef.current;
+    if (!ready || !mind || !container) return;
+    mind.scale(Math.min(mind.scaleMax, mind.scaleVal + ZOOM_STEP), getZoomCenter(container.getBoundingClientRect()));
   }
   function handleZoomOut() {
     const mind = mindRef.current;
-    if (!mind) return;
-    mind.scale(Math.max(mind.scaleMin, mind.scaleVal - ZOOM_STEP));
+    const container = containerRef.current;
+    if (!ready || !mind || !container) return;
+    mind.scale(Math.max(mind.scaleMin, mind.scaleVal - ZOOM_STEP), getZoomCenter(container.getBoundingClientRect()));
   }
   function handleFit() {
     mindRef.current?.scaleFit();
@@ -355,7 +406,7 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
         />
       )}
 
-      {pendingDeleteId && (
+      {pendingDeleteId && !readOnly && (
         <div className="confirm-delete">
           <p>{deleteConfirmMessage(nodes, pendingDeleteId)}</p>
           <button type="button" className="btn btn-danger" onClick={confirmDelete}>
