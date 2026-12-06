@@ -6,6 +6,7 @@ import type { MindmapNode } from '../../types';
 import { fromMindElixir, toMindElixir } from './mindElixirAdapter';
 import { NoteEditor, TextColorPicker } from './NodeExtras';
 import { getZoomCenter } from './zoom';
+import { downloadImageBlob, getImageFilename } from './exportImage';
 import {
   addChild as addChildNode,
   addSibling as addSiblingNode,
@@ -36,6 +37,9 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
   // (무한 루프 방지 + 드래그/편집 중 선택이 리셋되는 것을 막는다).
   const lastSyncedRef = useRef<MindmapNode[]>(nodes);
   const [ready, setReady] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const exportingMindRef = useRef<MindElixir | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [noteOpenId, setNoteOpenId] = useState<string | null>(null);
@@ -277,6 +281,29 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
   function handleFit() {
     mindRef.current?.scaleFit();
   }
+  async function handleExportImage() {
+    const mind = mindRef.current;
+    if (!ready || !mind || initializedMindRef.current !== mind || exportingMindRef.current) return;
+    exportingMindRef.current = mind;
+    setExporting(true);
+    setExportError(null);
+    const filename = getImageFilename(lastSyncedRef.current.find((node) => node.parentId === null)?.text ?? '');
+    const isCurrentMind = () => initializedMindRef.current === mind;
+    try {
+      const { exportImageBlob } = await import('@mind-elixir/export-mindmap');
+      if (!isCurrentMind()) return;
+      // 0.1.11은 mind.nodes 전체를 offsetWidth/offsetHeight로 복제하고 변환을 제거한다.
+      // 확대·이동은 부모 mind.map에만 적용되므로 화면 밖 가지도 보기 변경 없이 포함된다.
+      const blob = await exportImageBlob(mind, 'png', { watermarkEnabled: false });
+      if (!isCurrentMind()) return;
+      downloadImageBlob(blob, filename);
+    } catch {
+      if (isCurrentMind()) setExportError('이미지를 만들지 못했습니다. 다시 시도해 주세요.');
+    } finally {
+      if (exportingMindRef.current === mind) exportingMindRef.current = null;
+      if (isCurrentMind()) setExporting(false);
+    }
+  }
   function handleToggleView() {
     setOpenPopover((p) => (p === 'view' ? null : 'view'));
   }
@@ -392,8 +419,23 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
               맞춤
             </span>
           </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={handleExportImage}
+            disabled={!ready || exporting}
+            aria-label={exporting ? '저장 중…' : '이미지 저장'}
+            aria-busy={exporting}
+          >
+            <span className="label-full">{exporting ? '저장 중…' : '이미지 저장'}</span>
+            <span className="label-short" aria-hidden="true">
+              {exporting ? '저장 중…' : '저장'}
+            </span>
+          </button>
         </div>
       </div>
+
+      {exportError && <p className="field-error" role="alert">{exportError}</p>}
 
       {noteNode && (
         <NoteEditor
