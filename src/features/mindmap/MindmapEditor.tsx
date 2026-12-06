@@ -79,6 +79,8 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
       },
       editable: !readOnly,
       toolBar: false, // 자체 버튼 툴바를 따로 둔다
+      // 빈 곳을 왼쪽 버튼으로 끌면 맵이 움직이게 한다. 여러 항목 고르기 상자는 오른쪽 버튼 끌기로 넘긴다.
+      mouseSelectionButton: 2,
       newTopicName: '', // 라이브러리가 만드는 새 노드도 빈 글로 시작(모델 규칙과 통일)
       contextMenu: { locale: ko },
       before: {
@@ -316,7 +318,7 @@ export default function MindmapEditor({ nodes, onChange, readOnly = false }: Min
 
   return (
     <div className="mindmap-editor">
-      <p className="mindmap-hint">두 손가락으로 확대·축소할 수 없습니다 — 아래 버튼을 사용하세요.</p>
+      <p className="mindmap-hint">빈 곳을 끌면 맵이 움직입니다. 두 손가락으로 확대·축소할 수 없습니다 — 아래 버튼을 사용하세요.</p>
       <div className="mindmap-toolbar" role="toolbar" aria-label="마인드맵 편집 도구">
         <button
           type="button"
