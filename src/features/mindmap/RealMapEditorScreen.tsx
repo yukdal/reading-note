@@ -20,6 +20,15 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : '알 수 없는 오류가 발생했습니다.';
 }
 
+export function confirmEditorNavigation(
+  state: SaveState, draftError: string | null, confirm: (message: string) => boolean,
+): boolean {
+  if (state === 'saved') return true;
+  return confirm(draftError
+    ? '아직 저장되지 않은 편집이 있습니다. 브라우저에 초안도 저장하지 못해 편집 내용이 사라질 수 있습니다. 그래도 이동할까요?'
+    : '아직 저장되지 않은 편집이 있습니다. 초안은 이 브라우저에 보존됩니다. 그래도 이동할까요?');
+}
+
 function downloadDraftExport(bookId: string, nodes: MindmapNode[], baseVersion: number): void {
   const payload = {
     type: 'reading-note-draft',
@@ -140,15 +149,16 @@ export default function RealMapEditorScreen({ book, mode, userId, onBack, onSwit
   // 로그아웃 버튼은 여기 넣지 않는다. AutosavingWorkspace가 마운트되면(= 'ready' 단계) 그
   // 안에서 미저장 변경을 확인하는 guarded 버전을 따로 그리므로, 여기서 unguarded 버튼을
   // 같이 두면 두 버튼이 겹치고 저장 확인 없이 바로 로그아웃될 수 있다.
-  const header = (
+  const renderHeader = (back: () => void) => (
     <div className="editor-header">
       <h1>{book.title}</h1>
-      <button type="button" className="btn" onClick={onBack}>
+      <button type="button" className="btn" onClick={back}>
         책장으로 돌아가기
       </button>
     </div>
   );
-  // 'ready'가 아닌 단계는 미저장 변경이 있을 수 없으므로(AutosavingWorkspace가 아예 없음)
+  const header = renderHeader(onBack);
+  // 'ready'가 아닌 단계는 새 편집이 없고, 기존 초안은 캐시에 유지되므로
   // 곧바로 로그아웃해도 안전하다.
   const simpleLogoutButton = (
     <button type="button" className="btn" onClick={onLogout}>
@@ -258,7 +268,8 @@ export default function RealMapEditorScreen({ book, mode, userId, onBack, onSwit
       onSwitchMode={onSwitchMode}
       onConflict={() => setPhase({ kind: 'conflict' })}
       onSilentServerUpdate={() => setReloadToken((t) => t + 1)}
-      header={header}
+      renderHeader={renderHeader}
+      onBack={onBack}
       onLogout={onLogout}
     />
   );
@@ -282,7 +293,8 @@ interface AutosavingWorkspaceProps {
   onSwitchMode: (mode: EditorMode) => void;
   onConflict: () => void;
   onSilentServerUpdate: () => void;
-  header: ReactNode;
+  renderHeader: (back: () => void) => ReactNode;
+  onBack: () => void;
   onLogout: () => void;
 }
 
@@ -296,7 +308,8 @@ function AutosavingWorkspace({
   onSwitchMode,
   onConflict,
   onSilentServerUpdate,
-  header,
+  renderHeader,
+  onBack,
   onLogout,
 }: AutosavingWorkspaceProps) {
   const [nodes, setNodes] = useState(recoveredDraft ?? initialNodes);
@@ -386,11 +399,7 @@ function AutosavingWorkspace({
   }, [hasUnsaved]);
 
   function guardedNav(action: () => void) {
-    if (!hasUnsaved) {
-      action();
-      return;
-    }
-    if (window.confirm('아직 저장되지 않은 편집이 있습니다. 초안은 이 브라우저에 보존됩니다. 그래도 이동할까요?')) {
+    if (confirmEditorNavigation(saveState, draftError, (message) => window.confirm(message))) {
       action();
     }
   }
@@ -437,7 +446,7 @@ function AutosavingWorkspace({
 
   return (
     <div className="editor-page">
-      {header}
+      {renderHeader(() => guardedNav(onBack))}
       <div className="editor-header">
         <div className="editor-tabs" role="tablist" aria-label="마인드맵 보기 전환">
           <button

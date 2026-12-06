@@ -38,13 +38,16 @@ export function classifyError(err: unknown): ApiError {
 
   const obj = (err ?? {}) as { code?: string; status?: number; name?: string; message?: string };
 
+  if (obj.name === 'AuthRetryableFetchError') {
+    return { kind: 'network', message: KOREAN_MESSAGE.network };
+  }
+
   if (
     obj.status === 401 ||
     obj.name === 'AuthSessionMissingError' ||
-    obj.name === 'AuthRetryableFetchError' ||
     obj.code === 'PGRST301'
   ) {
-    return { kind: obj.name === 'AuthRetryableFetchError' ? 'network' : 'auth', message: KOREAN_MESSAGE.auth };
+    return { kind: 'auth', message: KOREAN_MESSAGE.auth };
   }
   if (obj.code === '42501') return { kind: 'forbidden', message: KOREAN_MESSAGE.forbidden };
   if (obj.code === '22023' || obj.code === '23514') return { kind: 'validation', message: KOREAN_MESSAGE.validation };

@@ -25,6 +25,7 @@ import {
 } from './data/api';
 import AuthScreen from './features/auth/AuthScreen';
 import BackupPanel from './features/backup/BackupPanel';
+import { fetchSnapshot, applyImport } from './features/backup/backup';
 
 // 데모 모드(Supabase env 없음)에서만 쓰는 고정 사용자 id. 실제 모드는 session.user.id를 쓴다.
 
@@ -43,6 +44,17 @@ function parseHash(hash: string): Route {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : '알 수 없는 오류가 발생했습니다.';
+}
+
+export interface AccountScope { userId: string | null; generation: number }
+
+/** 같은 사용자의 토큰 갱신은 유지하고, 재로그인도 별개의 작업 세대로 구분한다. */
+export function nextAccountScope(scope: AccountScope, userId: string | null): AccountScope {
+  return scope.userId === userId ? scope : { userId, generation: scope.generation + 1 };
+}
+
+export function shouldResetScreen(prevUserId: string | null, nextUserId: string | null): boolean {
+  return prevUserId !== null && prevUserId !== nextUserId;
 }
 
 export default function App() {
@@ -66,20 +78,48 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [sessionChecked, setSessionChecked] = useState(demoMode);
   const [recoveryMode, setRecoveryMode] = useState(false);
+  const scopeRef = useRef<AccountScope>({ userId: demoMode ? DEMO_USER_ID : null, generation: 0 });
+  const [scope, setScope] = useState(scopeRef.current);
+  const isCurrent = useCallback(() => scopeRef.current === scope, [scope]);
 
   useEffect(() => {
     if (demoMode || !supabase) return;
     let active = true;
-    supabase.auth.getSession().then(({ data }) => {
-      if (!active) return;
-      setSession(data.session);
+    let authEventReceived = false;
+    function acceptSession(newSession: Session | null, recovery = false) {
+      const prevUserId = scopeRef.current.userId;
+      const next = nextAccountScope(scopeRef.current, newSession?.user.id ?? null);
+      if (next !== scopeRef.current) {
+        // 렌더/이펙트를 기다리지 않고 이전 비동기 작업부터 무효화한다.
+        scopeRef.current = next;
+        setScope(next);
+      }
+      if (shouldResetScreen(prevUserId, next.userId)) {
+        setBooks([]);
+        setBooksError(null);
+        setBooksCachedAt(null);
+        setBooksLoading(true);
+        setSelected(null);
+        setEditing(null);
+        setBookActionError(null);
+        setBookActionBusy(false);
+        newBookIdRef.current = null;
+        setRecoveryMode(false);
+        setRoute({ name: 'shelf' });
+        goTo('#/');
+      }
+      if (recovery) setRecoveryMode(true);
+      setSession(newSession);
       setSessionChecked(true);
+    }
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active || authEventReceived) return;
+      acceptSession(data.session);
     });
     const { data: sub } = supabase.auth.onAuthStateChange((event, newSession) => {
       if (!active) return;
-      if (event === 'PASSWORD_RECOVERY') setRecoveryMode(true);
-      setSession(newSession);
-      setSessionChecked(true);
+      authEventReceived = true;
+      acceptSession(newSession, event === 'PASSWORD_RECOVERY');
     });
     return () => {
       active = false;
@@ -96,30 +136,33 @@ export default function App() {
   const [booksLoading, setBooksLoading] = useState(true);
 
   const loadBooks = useCallback(async () => {
-    if (!userId) return;
+    if (!userId || !isCurrent()) return;
     setBooksLoading(true);
     try {
       const list = demoMode ? await loadDemoBooks(demoBooks) : await listBooks();
+      if (!isCurrent()) return;
       setBooks(list);
       setBooksError(null);
       setBooksCachedAt(null);
       if (!demoMode) void putBooksCache(userId, list);
     } catch (err) {
+      if (!isCurrent()) return;
       setBooksError(classifyError(err));
       const cached = await getBooksCache(userId).catch(() => null);
+      if (!isCurrent()) return;
       setBooks(cached?.books ?? []);
       setBooksCachedAt(cached?.cachedAt ?? null);
     } finally {
-      setBooksLoading(false);
+      if (isCurrent()) setBooksLoading(false);
     }
-  }, [demoMode, userId]);
+  }, [demoMode, userId, isCurrent]);
 
   useEffect(() => {
     if (demoMode || !session || recoveryMode) return;
     void loadBooks();
     // session 객체 참조는 토큰 갱신마다 바뀌므로 user id로만 의존한다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [demoMode, session?.user.id, recoveryMode]);
+  }, [demoMode, session?.user.id, recoveryMode, loadBooks]);
 
   useEffect(() => {
     if (demoMode) void loadBooks();
@@ -163,6 +206,7 @@ export default function App() {
 
   // ---- 실제 모드 책 CRUD (Supabase RPC) ----
   async function handleBookFormSubmit(input: BookInput) {
+    if (!isCurrent()) return;
     if (demoMode) {
       setBookActionError(null);
       setBookActionBusy(true);
@@ -171,12 +215,14 @@ export default function App() {
         const current = editing === 'new' ? null : editing;
         const id = current?.id ?? newBookIdRef.current ?? crypto.randomUUID();
         newBookIdRef.current = id;
-        setBooks(await saveDemoBook(demoBooks, id, input, current?.updated_at ?? null));
+        const list = await saveDemoBook(demoBooks, id, input, current?.updated_at ?? null);
+        if (!isCurrent()) return;
+        setBooks(list);
         closeForm();
       } catch (err) {
-        setBookActionError(errorMessage(err));
+        if (isCurrent()) setBookActionError(errorMessage(err));
       } finally {
-        setBookActionBusy(false);
+        if (isCurrent()) setBookActionBusy(false);
       }
       return;
     }
@@ -188,7 +234,9 @@ export default function App() {
         const id = newBookIdRef.current ?? crypto.randomUUID();
         newBookIdRef.current = id; // 실패해도 유지 -> 재시도는 같은 id로
         const { book } = await apiCreateBook(id, input);
+        if (!isCurrent()) return;
         setBooks((prev) => {
+          if (!isCurrent()) return prev;
           const next = [...prev, book];
           void putBooksCache(userId, next);
           return next;
@@ -202,14 +250,17 @@ export default function App() {
       let mapVersion: number | null = null;
       if (titleChanged) {
         const cached = await getCachedMap(userId, current.id);
+        if (!isCurrent()) return;
         if (cached.draft) {
           setBookActionError('마인드맵 저장을 먼저 끝내세요.');
           return;
         }
         mapVersion = cached.saved?.version ?? (await getMindmap(current.id)).version;
+        if (!isCurrent()) return;
       }
 
       const result = await apiUpdateBook(current.id, current.updated_at, input, mapVersion);
+      if (!isCurrent()) return;
       if (result.status === 'conflict') {
         void refreshCachedMap(userId, current.id);
         setBooks((prev) => prev.map((b) => (b.id === current.id ? result.book : b)));
@@ -218,6 +269,7 @@ export default function App() {
         return;
       }
       setBooks((prev) => {
+        if (!isCurrent()) return prev;
         const next = prev.map((b) => (b.id === current.id ? result.book : b));
         void putBooksCache(userId, next);
         return next;
@@ -225,34 +277,41 @@ export default function App() {
       if (titleChanged) void refreshCachedMap(userId, current.id); // 제목이 바뀌면 서버가 맵 버전을 올린다
       closeForm();
     } catch (err) {
-      setBookActionError(classifyError(err).message);
+      if (isCurrent()) setBookActionError(classifyError(err).message);
     } finally {
-      setBookActionBusy(false);
+      if (isCurrent()) setBookActionBusy(false);
     }
   }
 
   /** 서버의 최신 맵 버전으로 캐시를 맞춘다. 실패하면 캐시를 비워 다음에 서버에서 읽게 한다. 절대 throw하지 않는다. */
   async function refreshCachedMap(uid: string, bookId: string) {
+    if (!isCurrent()) return;
     try {
-      await putSaved(uid, bookId, await getMindmap(bookId));
+      const map = await getMindmap(bookId);
+      if (!isCurrent()) return;
+      await putSaved(uid, bookId, map);
     } catch {
+      if (!isCurrent()) return;
       await putSaved(uid, bookId, null).catch(() => {});
     }
   }
 
   async function handleDeleteBook(id: string) {
+    if (!isCurrent()) return;
     if (demoMode) {
       const book = books.find((b) => b.id === id);
       if (!book) return;
       setBookActionError(null);
       setBookActionBusy(true);
       try {
-        setBooks(await deleteDemoBook(demoBooks, book));
+        const list = await deleteDemoBook(demoBooks, book);
+        if (!isCurrent()) return;
+        setBooks(list);
         setSelected(null);
       } catch (err) {
-        setBookActionError(errorMessage(err));
+        if (isCurrent()) setBookActionError(errorMessage(err));
       } finally {
-        setBookActionBusy(false);
+        if (isCurrent()) setBookActionBusy(false);
       }
       return;
     }
@@ -263,8 +322,11 @@ export default function App() {
     setBookActionBusy(true);
     try {
       const cached = await getCachedMap(userId, id);
+      if (!isCurrent()) return;
       const mapVersion = cached.saved?.version ?? (await getMindmap(id)).version;
+      if (!isCurrent()) return;
       const result = await apiDeleteBook(id, book.updated_at, mapVersion);
+      if (!isCurrent()) return;
       if (result.status === 'conflict') {
         void refreshCachedMap(userId, id);
         setBooks((prev) => prev.map((b) => (b.id === id ? result.book : b)));
@@ -274,6 +336,7 @@ export default function App() {
       }
       // result.status === 'ok' (대상이 이미 없던 경우도 api.deleteBook이 여기로 정규화해 돌려준다)
       setBooks((prev) => {
+        if (!isCurrent()) return prev;
         const next = prev.filter((b) => b.id !== id);
         void putBooksCache(userId, next);
         return next;
@@ -282,19 +345,23 @@ export default function App() {
       void putSaved(userId, id, null);
       void putDraft(userId, id, null);
     } catch (err) {
-      setBookActionError(classifyError(err).message);
+      if (isCurrent()) setBookActionError(classifyError(err).message);
     } finally {
-      setBookActionBusy(false);
+      if (isCurrent()) setBookActionBusy(false);
     }
   }
 
   async function handleLogout() {
-    if (demoMode || !supabase || !userId) return;
+    if (demoMode || !supabase || !userId || !isCurrent()) return;
     const uid = userId;
     const ids = await listDraftBookIds(uid).catch(() => []);
+    if (!isCurrent()) return;
     if (ids.length > 0 && !window.confirm(`저장되지 않은 초안 ${ids.length}권이 이 브라우저에서 지워집니다. 먼저 맵 화면의 '내 초안 내보내기'로 저장할 수 있습니다. 그래도 로그아웃할까요?`)) return;
     await supabase.auth.signOut();
+    // SIGNED_OUT 알림은 위 세대를 이미 무효화한다. 그 정상 전환에서만 기존 캐시를 지운다.
+    if (!isCurrent() && !(scopeRef.current.userId === null && scopeRef.current.generation === scope.generation + 1)) return;
     await clearUser(uid).catch(() => {});
+    if (!isCurrent()) return;
     setBooks([]);
     setBooksError(null);
     setBooksCachedAt(null);
@@ -367,7 +434,7 @@ export default function App() {
 
     return (
       <RealMapEditorScreen
-        key={book.id}
+        key={`${scope.generation}:${book.id}`}
         book={book}
         mode={route.name}
         userId={userId as string}
@@ -420,12 +487,27 @@ export default function App() {
         )}
 
         <BackupPanel
+          key={scope.generation}
           readOnly={isOffline}
-          checkUnsavedChanges={() => (userId ? listDraftBookIds(userId).then((ids) => ids.length > 0) : Promise.resolve(false))}
+          checkUnsavedChanges={async () => {
+            if (!isCurrent()) return true;
+            const ids = userId ? await listDraftBookIds(userId) : [];
+            return !isCurrent() || ids.length > 0;
+          }}
           onImported={() => void loadBooks()}
           exportEnabled={!demoMode}
-          loadSnapshot={demoMode ? () => fetchDemoSnapshot(demoBooks) : undefined}
-          importData={demoMode ? (diff) => applyDemoImport(demoBooks, diff) : undefined}
+          loadSnapshot={async () => {
+            if (!isCurrent()) throw new Error('계정이 변경되었습니다.');
+            const snapshot = demoMode ? await fetchDemoSnapshot(demoBooks) : await fetchSnapshot();
+            if (!isCurrent()) throw new Error('계정이 변경되었습니다.');
+            return snapshot;
+          }}
+          importData={async (diff) => {
+            if (!isCurrent()) throw new Error('계정이 변경되었습니다.');
+            const result = demoMode ? await applyDemoImport(demoBooks, diff) : await applyImport(diff);
+            if (!isCurrent()) throw new Error('계정이 변경되었습니다.');
+            return result;
+          }}
         />
       </main>
 
